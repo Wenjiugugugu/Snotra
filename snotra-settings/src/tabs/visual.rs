@@ -305,15 +305,18 @@ fn theme_card(ui: &mut egui::Ui, label: &str, colors: &[&str; 5], active: bool) 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
 
-        // Card background
-        let bg = if active {
-            ui.visuals().selection.bg_fill
+        // Card background and outline
+        let visuals = ui.visuals();
+        // ホバーの枠線（`hovered.bg_stroke`）は選択中と同じ `ACCENT` で、使うと 2 枚とも選択中に見える。
+        let border = visuals.widgets.inactive.bg_stroke;
+        let (bg, outline) = if active {
+            (visuals.selection.bg_fill, visuals.selection.stroke)
         } else if response.hovered() {
-            ui.visuals().widgets.hovered.bg_fill
+            (visuals.widgets.hovered.bg_fill, border)
         } else {
-            ui.visuals().widgets.inactive.bg_fill
+            (visuals.widgets.inactive.bg_fill, border)
         };
-        painter.rect_filled(rect, 4.0, bg);
+        painter.rect(rect, 4.0, bg, outline, egui::StrokeKind::Inside);
 
         // Swatches
         let swatch_y = rect.min.y + 4.0;
@@ -356,6 +359,8 @@ mod tests {
         focus_ring_from,
     };
     use snotra_core::config::{Config, ThemePreset};
+
+    use crate::style;
 
     /// 4 プリセットすべてで、選択の帯がその下の色から見分けられる（#1578）。
     ///
@@ -498,5 +503,47 @@ mod tests {
         drifts("hint_text_color", |c| {
             c.visual.hint_text_color = "#123456".to_string()
         });
+    }
+
+    /// テーマカードは、選んでいなくても輪郭が見え（#1690）、`ACCENT` の枠が付くのは選択中だけである。
+    /// カードの塗り（`WIDGET_BG`）は背景とほとんど同じ色なので、輪郭を作るのは枠線である。
+    #[test]
+    fn theme_card_outline_marks_only_the_active_card() {
+        for (active, hovered, outline) in [
+            (false, false, style::WIDGET_BORDER),
+            (false, true, style::WIDGET_BORDER),
+            (true, false, style::ACCENT),
+        ] {
+            let ctx = egui::Context::default();
+            crate::app::apply_win11_theme(&ctx);
+            let frame = |events: Vec<egui::Event>| {
+                let mut card = None;
+                let input = egui::RawInput {
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    card = Some(super::theme_card(ui, "t", &["#FFFFFF"; 5], active));
+                });
+                output.textures_delta.clear();
+                (card.expect("カードを描いた"), output)
+            };
+            let (mut card, mut output) = frame(Vec::new());
+            if hovered {
+                // 当たり判定は前のフレームの矩形で行われるので、載せたあとにもう 1 枚描く。
+                let center = card.rect.center();
+                frame(vec![egui::Event::PointerMoved(center)]);
+                (card, output) = frame(Vec::new());
+            }
+            assert_eq!(card.hovered(), hovered, "ホバーの前提が成り立っていない");
+            let outlined = output.shapes.iter().any(|s| {
+                matches!(&s.shape, egui::Shape::Rect(r)
+                    if r.rect == card.rect && r.stroke.width > 0.0 && r.stroke.color == outline)
+            });
+            assert!(
+                outlined,
+                "active={active} hovered={hovered}: 期待した輪郭が無い"
+            );
+        }
     }
 }
