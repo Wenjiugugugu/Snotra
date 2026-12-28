@@ -134,6 +134,7 @@ impl IconCache {
 /// 失敗の 3 分類は `is_transient` が担う（呼び出し側が再試行の可否を決める材料）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IconFailure {
+    ComInitFailed(i32),
     /// `SHGetFileInfoW` が 0 を返した（パス不在・アクセス不可を含む）。
     ShellQueryFailed(u32),
     /// 戻り値は非 0 だが HICON が無効。
@@ -156,13 +157,63 @@ impl IconFailure {
     /// 再試行で解消しうるか。`false` は「このパスにアイコンは無い」に近い恒久的失敗。
     pub fn is_transient(self) -> bool {
         match self {
-            // GDI/DC 系は資源枯渇で一時的に落ちうる。shell 問い合わせも同様（不在は
-            // 呼び出し側が Path::exists() で切り分ける）。
+            Self::ComInitFailed(_) => true,
             Self::CreateDcFailed(_) | Self::GetDiBitsFailed(_) | Self::IconInfoFailed(_) => true,
             Self::ShellQueryFailed(_) | Self::NoIconHandle => true,
             // モノクロ・全ゼロ・エンコード失敗はそのアイコン固有で、再試行しても同じ。
             Self::NoColorBitmap | Self::AllPixelsZero | Self::PngEncodeFailed => false,
         }
+    }
+}
+
+// 初回の並行呼び出しが HICON を取りこぼすため、実在のパスに触れずに一度だけ通す。
+pub(crate) fn prime_icon_shell() {
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
+    use windows::Win32::UI::Shell::SHGFI_USEFILEATTRIBUTES;
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        let mut info = SHFILEINFOW::default();
+        // SAFETY: 名前は終端付きで、info は呼び出し中有効。受け取った HICON はここで破棄する。
+        unsafe {
+            let result = SHGetFileInfoW(
+                windows::core::w!("snotra.exe"),
+                FILE_ATTRIBUTE_NORMAL,
+                Some(&mut info),
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
+            );
+            if result == 0 || info.hIcon.is_invalid() {
+                crate::commands::trace_command(
+                    "icon:prime_failed",
+                    serde_json::json!({"result":result}),
+                );
+            }
+            if !info.hIcon.is_invalid() {
+                let _ = DestroyIcon(info.hIcon);
+            }
+        }
+    });
+}
+
+// 各 STA の初回を、ネットワーク上にもありうる検索結果ではなく読み込み済みのシステム DLL で済ませる。
+pub(crate) fn prime_icon_worker() {
+    use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    let mut path = [0u16; 260];
+    // SAFETY: kernel32 はプロセスの存続中ロード済み。借りたハンドルは解放しない。
+    let len = unsafe {
+        let Ok(module) = GetModuleHandleW(windows::core::w!("kernel32.dll")) else {
+            return;
+        };
+        GetModuleFileNameW(Some(module), &mut path) as usize
+    };
+    if len > 0
+        && len < path.len()
+        && let Err(reason) = extract_icon(&String::from_utf16_lossy(&path[..len]))
+    {
+        crate::commands::trace_command(
+            "icon:worker_prime_failed",
+            serde_json::json!({"reason":format!("{reason:?}")}),
+        );
     }
 }
 

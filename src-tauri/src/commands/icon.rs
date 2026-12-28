@@ -3,6 +3,56 @@ use rayon::prelude::*;
 use crate::icon::{IconCache, IconCacheState, IconFailure, extract_png};
 use crate::state::AppState;
 
+// 共有プールの設定から独立させ、少ないコアの環境でも共有の応答待ちに備えて 4 本を残す。
+fn icon_threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(4, 8))
+}
+
+// 応答しない共有のシェル呼び出しで、検索・索引のスレッドを埋めない (#1699)。
+static ICON_POOL: std::sync::LazyLock<Result<rayon::ThreadPool, rayon::ThreadPoolBuildError>> =
+    std::sync::LazyLock::new(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(icon_threads())
+            .thread_name(|i| format!("icon-extract-{i}"))
+            .exit_handler(|_| {
+                // SAFETY: 初期化と同じスレッドで、S_FALSE も含めて成功時だけ対にする。
+                if ICON_COM.with(|c| matches!(c.get(), Some(Ok(())))) {
+                    unsafe { windows::Win32::System::Com::CoUninitialize() };
+                }
+            })
+            .build()
+    });
+
+thread_local! {
+    static ICON_COM: std::cell::OnceCell<Result<(), IconFailure>> = const { std::cell::OnceCell::new() };
+}
+
+fn init_icon_com() -> Result<(), IconFailure> {
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    // SAFETY: 専用スレッドで一度だけ初期化し、終了時に成功分だけ解放する。
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    hr.ok().map_err(|_| IconFailure::ComInitFailed(hr.0))
+}
+
+// 初めて入力欄がフォーカスを得たときに開始する。UI はプールの生成もシェルも待たない。
+pub(crate) fn prepare_icons() {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("icon-prepare".to_owned())
+            .spawn(|| {
+                if let Ok(pool) = &*ICON_POOL {
+                    pool.broadcast(|_| {
+                        if ICON_COM.with(|c| c.get_or_init(init_icon_com).is_ok()) {
+                            crate::icon::prime_icon_shell();
+                            crate::icon::prime_icon_worker();
+                        }
+                    });
+                }
+            });
+    });
+}
+
 /// アイコン表示が有効ならキャッシュを読み込み済みにして、いまの設定の件数上限を当て、その上限を
 /// 返す。無効ならキャッシュを捨てて `None` を返す。
 ///
@@ -71,7 +121,10 @@ pub(crate) fn load_icon_pngs(
     icons: &IconCacheState,
     paths: Vec<String>,
 ) -> Vec<(String, IconOutcome)> {
-    load_icon_pngs_with(state, icons, paths, extract_png)
+    load_icon_pngs_with(state, icons, paths, |path| {
+        crate::icon::prime_icon_shell();
+        extract_png(path)
+    })
 }
 
 /// [`load_icon_pngs`] の中身。抽出を引数で受けるのは、テストがシェルを呼ばずに、抽出の成否と、
@@ -99,34 +152,49 @@ fn load_icon_pngs_with(
             })
             .collect()
     };
-    // Step 2: 無いものだけをロック外で抽出する（rayon）。結果は `requested` の `None` と同じ順に並ぶ。
-    // **キャッシュにあるものを rayon へ流さない**——検索や索引の構築が同じスレッドを使っていると、
-    // 抽出の要らないものまで空きを待つ。
+    // 全件ヒットなら専用プールの初期化も空き待ちも避ける。
     let misses: Vec<&str> = requested
         .iter()
         .filter(|(_, hit)| hit.is_none())
         .map(|(p, _)| p.as_str())
         .collect();
-    let extracted: Vec<Result<Vec<u8>, IconFailure>> = misses
-        .into_par_iter()
-        .map(|p| {
-            let outcome = extract(p);
-            if let Err(reason) = &outcome {
-                // #692: 失敗を握りつぶさず理由を残す。呼び出し側は「アイコンが無い」と
-                // 「一時的に取れなかった」を区別できないため、ここが唯一の観測点である。
-                crate::commands::trace_command(
-                    "icon:extract_failed",
-                    serde_json::json!({
-                        "path": p,
-                        "reason": format!("{reason:?}"),
-                        "transient": reason.is_transient(),
-                        "exists": std::path::Path::new(p).exists(),
-                    }),
-                );
-            }
-            outcome
+    let extract_one = |p: &str, com: Result<(), IconFailure>| {
+        let outcome = com.and_then(|_| extract(p));
+        if let Err(reason) = &outcome {
+            // 失敗した共有へ、記録のためだけに再度アクセスしない。
+            crate::commands::trace_command(
+                "icon:extract_failed",
+                serde_json::json!({
+                    "path": p,
+                    "reason": format!("{reason:?}"),
+                    "transient": reason.is_transient(),
+                }),
+            );
+        }
+        outcome
+    };
+    let extracted: Vec<_> = if misses.is_empty() {
+        Vec::new()
+    } else if let Ok(pool) = &*ICON_POOL {
+        pool.install(|| {
+            misses
+                .into_par_iter()
+                .map(|p| {
+                    let com = ICON_COM.with(|c| *c.get_or_init(init_icon_com));
+                    extract_one(p, com)
+                })
+                .collect()
         })
-        .collect();
+    } else {
+        // 専用スレッドを確保できない時も、共有プールに戻さず呼び出し元で処理する。
+        let com = init_icon_com();
+        let results = misses.into_iter().map(|p| extract_one(p, com)).collect();
+        if com.is_ok() {
+            // SAFETY: このスレッドで成功した初期化と対にする。
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+        results
+    };
     // Step 3: 抽出したものを挿入し、手元の PNG を返す（1 ロック）。
     let mut cache = icons.lock().unwrap();
     let Some(c) = cache.as_mut() else {
@@ -298,6 +366,74 @@ mod tests {
             keys,
             "上限を超えず、最も古いものから落とす"
         );
+    }
+
+    #[test]
+    fn stalled_icon_workers_leave_search_available() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let timeout = Duration::from_secs(5);
+        // 索引の構築も共有プールを使う。抽出を止める前に済ませ、検索だけを測る。
+        let entries = (0..4096)
+            .map(|i| snotra_core::indexer::AppEntry {
+                name: if i == 0 {
+                    "needle".to_owned()
+                } else {
+                    format!("item{i}")
+                },
+                target_path: format!(r"C:\fake\{i}.lnk"),
+                is_folder: false,
+            })
+            .collect();
+        let history = HistoryStore::load_in(
+            &std::env::temp_dir().join(format!("snotra-icon-test-{}-unused", std::process::id())),
+        );
+        let mut config = Config::default();
+        config.appearance.show_icons = true;
+        let state =
+            std::sync::Arc::new(AppState::new(Engine::new(entries, history, config), false));
+        let threads = ICON_POOL.as_ref().unwrap().current_num_threads();
+        let icon_state = state.clone();
+        let icons = std::sync::Arc::new(loaded_cache(1).0);
+        let loader_icons = icons.clone();
+        let (started, workers) = mpsc::channel();
+        let loader = std::thread::spawn(move || {
+            let state = icon_state;
+            let icons = loader_icons;
+            let keys = (0..threads).map(|i| i.to_string()).collect();
+            load_icon_pngs_with(&state, &icons, keys, |_| {
+                let (release, wait) = mpsc::channel();
+                started
+                    .send((std::thread::current().name().map(str::to_owned), release))
+                    .unwrap();
+                wait.recv_timeout(timeout * 3).unwrap();
+                Ok(vec![1])
+            });
+        });
+        let mut blocked = Vec::new();
+        let mut isolated = true;
+        for _ in 0..threads {
+            let (name, release) = workers.recv_timeout(timeout).unwrap();
+            isolated &= name.unwrap_or_default().starts_with("icon-extract-");
+            blocked.push(release);
+        }
+        let (done, result) = mpsc::channel();
+        let search = std::thread::spawn(move || {
+            let count = state.engine.lock().unwrap().search("needle").len();
+            let hit = load_icon_pngs_with(&state, &icons, paths(&["k0"]), |_| {
+                panic!("キャッシュヒットを再抽出した")
+            });
+            let _ = done.send((count, hit));
+        });
+        let count = result.recv_timeout(timeout);
+        for release in blocked {
+            release.send(()).unwrap();
+        }
+        loader.join().unwrap();
+        search.join().unwrap();
+        assert_eq!(count.unwrap(), (1, vec![cached("k0")]));
+        assert!(isolated);
     }
 
     /// 抽出の結果は、要求の順だけでパスと対になる。取り違えると、別のファイルのアイコンが行に出る。
