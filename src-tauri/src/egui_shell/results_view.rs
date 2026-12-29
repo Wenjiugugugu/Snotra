@@ -357,8 +357,8 @@ impl ResultsView {
             ) else {
                 return;
             };
-            let loaded = crate::commands::load_icon_pngs(&state, &icons, paths);
-            for (path, outcome) in loaded {
+            let bypass = std::sync::atomic::AtomicBool::new(bypass_gate);
+            crate::commands::load_icon_pngs(&state, &icons, paths, |path, outcome| {
                 // **「取れなかった」を 1 つに潰さない**（#692）。`retryable=false` は
                 // 「このパスにアイコンは無い」に近い恒久的失敗で、driver は即座に打ち切る。
                 let msg = match outcome {
@@ -380,15 +380,16 @@ impl ResultsView {
                     // パス固有の失敗ではないので再試行してよい。
                     IconOutcome::Unavailable => IconMsg::Missing(path, true),
                 };
-                let _ = tx.send(msg);
-            }
-            // イベント駆動 runtime を起こす（folder/main と同理由）。下限間隔を待つと、抽出が 1 ms で
-            // 終わっても取り込みまで 14 ms かかっていた（120 Hz・#1666 の計測）。
-            if bypass_gate {
-                crate::egui_shell::wake_results_bypassing_gate(&app);
-            } else {
-                egui_ctx.request_repaint();
-            }
+                if tx.send(msg).is_err() {
+                    return;
+                }
+                // 完了を待たずに起こす。下限間隔の迂回は世代の最初の通知だけ (#1666)。
+                if bypass.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    crate::egui_shell::wake_results_bypassing_gate(&app);
+                } else {
+                    egui_ctx.request_repaint();
+                }
+            });
         });
     }
 }

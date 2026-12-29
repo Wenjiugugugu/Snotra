@@ -1,5 +1,3 @@
-use rayon::prelude::*;
-
 use crate::icon::{IconCache, IconCacheState, IconFailure, extract_png};
 use crate::state::AppState;
 
@@ -14,12 +12,6 @@ static ICON_POOL: std::sync::LazyLock<Result<rayon::ThreadPool, rayon::ThreadPoo
         rayon::ThreadPoolBuilder::new()
             .num_threads(icon_threads())
             .thread_name(|i| format!("icon-extract-{i}"))
-            .exit_handler(|_| {
-                // SAFETY: 初期化と同じスレッドで、S_FALSE も含めて成功時だけ対にする。
-                if ICON_COM.with(|c| matches!(c.get(), Some(Ok(())))) {
-                    unsafe { windows::Win32::System::Com::CoUninitialize() };
-                }
-            })
             .build()
     });
 
@@ -29,7 +21,7 @@ thread_local! {
 
 fn init_icon_com() -> Result<(), IconFailure> {
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
-    // SAFETY: 専用スレッドで一度だけ初期化し、終了時に成功分だけ解放する。
+    // SAFETY: 常駐の専用スレッドは一度だけ初期化する。代替経路では同じスレッドで解放する。
     let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     hr.ok().map_err(|_| IconFailure::ComInitFailed(hr.0))
 }
@@ -100,66 +92,65 @@ pub(crate) enum IconOutcome {
     Unavailable,
 }
 
-fn all_unavailable(paths: Vec<String>) -> Vec<(String, IconOutcome)> {
-    paths
-        .into_iter()
-        .map(|p| (p, IconOutcome::Unavailable))
-        .collect()
-}
-
-/// egui worker 用: paths のアイコン PNG を（キャッシュ get-or-extract-insert して）owned で返す。
-/// ensure-loaded（件数上限の適用を含む）+ 3 段ロック規律（ヒットの複製 → ロック外抽出 → 挿入）。
-/// show_icons=false 時は全 `Unavailable`。
-///
-/// **返す PNG を、挿入した後のキャッシュから引き直さない。** 取得の間に、この取得の挿入や並行する
-/// worker が、要求したものを退避しうる（#1692）。
-///
-/// 抽出の間にキャッシュが捨てられ、別の worker が読み直していると、捨てる前にキャッシュにあった
-/// 版を返しうる（受容する残余）。その版は返すだけで、読み直したキャッシュへは入れない。
+/// ヒットは抽出前、ミスは完了ごとに 1 件ずつ渡す。通知・デコード中は錠を持たない。
 pub(crate) fn load_icon_pngs(
     state: &AppState,
     icons: &IconCacheState,
     paths: Vec<String>,
-) -> Vec<(String, IconOutcome)> {
-    load_icon_pngs_with(state, icons, paths, |path| {
-        crate::icon::prime_icon_shell();
-        extract_png(path)
-    })
+    emit: impl Fn(String, IconOutcome) + Sync,
+) {
+    load_icon_pngs_with(
+        state,
+        icons,
+        paths,
+        |path| {
+            crate::icon::prime_icon_shell();
+            extract_png(path)
+        },
+        emit,
+    )
 }
 
-/// [`load_icon_pngs`] の中身。抽出を引数で受けるのは、テストがシェルを呼ばずに、抽出の成否と、
-/// 抽出の間に起きる並行の変化（別の worker の挿入・キャッシュの破棄）を決めるためである。
 fn load_icon_pngs_with(
     state: &AppState,
     icons: &IconCacheState,
     paths: Vec<String>,
     extract: impl Fn(&str) -> Result<Vec<u8>, IconFailure> + Sync,
-) -> Vec<(String, IconOutcome)> {
-    let Some(cap) = ensure_icon_cache_loaded_if_enabled(state, icons) else {
-        return all_unavailable(paths);
+    emit: impl Fn(String, IconOutcome) + Sync,
+) {
+    let unavailable = |paths: Vec<String>| {
+        for p in paths {
+            emit(p, IconOutcome::Unavailable);
+        }
     };
-    // Step 1: キャッシュにあるものを複製する（1 ロック）。無いものは `None` のまま次へ渡す。
-    let requested: Vec<(String, Option<Vec<u8>>)> = {
+    let Some(cap) = ensure_icon_cache_loaded_if_enabled(state, icons) else {
+        return unavailable(paths);
+    };
+    // 挿入による退避の前に、要求されたヒットをすべて手元に残す (#1692)。
+    let mut misses = Vec::new();
+    let mut hits = Vec::new();
+    {
         let cache = icons.lock().unwrap();
         let Some(c) = cache.as_ref() else {
-            return all_unavailable(paths);
+            drop(cache);
+            return unavailable(paths);
         };
-        paths
-            .into_iter()
-            .map(|p| {
-                let hit = c.get(&p).map(<[u8]>::to_vec);
-                (p, hit)
-            })
-            .collect()
-    };
-    // 全件ヒットなら専用プールの初期化も空き待ちも避ける。
-    let misses: Vec<&str> = requested
-        .iter()
-        .filter(|(_, hit)| hit.is_none())
-        .map(|(p, _)| p.as_str())
-        .collect();
-    let extract_one = |p: &str, com: Result<(), IconFailure>| {
-        let outcome = com.and_then(|_| extract(p));
+        for p in paths {
+            if let Some(png) = c.get(&p) {
+                hits.push((p, png.to_vec()));
+            } else {
+                misses.push(p);
+            }
+        }
+    }
+    for (path, png) in hits {
+        emit(path, IconOutcome::Png(png));
+    }
+    if misses.is_empty() {
+        return;
+    }
+    let extract_one = |p: String, com: Result<(), IconFailure>| {
+        let outcome = com.and_then(|_| extract(&p));
         if let Err(reason) = &outcome {
             // 失敗した共有へ、記録のためだけに再度アクセスしない。
             crate::commands::trace_command(
@@ -171,57 +162,44 @@ fn load_icon_pngs_with(
                 }),
             );
         }
-        outcome
+        let outcome = {
+            let mut cache = icons.lock().unwrap();
+            match (cache.as_mut(), outcome) {
+                (None, _) => IconOutcome::Unavailable,
+                (Some(c), Ok(png)) => {
+                    c.insert(p.clone(), png.clone(), cap);
+                    IconOutcome::Png(png)
+                }
+                // 別の worker が挿入していれば、その分を返す。
+                (Some(c), Err(reason)) => match c.get(&p) {
+                    Some(png) => IconOutcome::Png(png.to_vec()),
+                    None => IconOutcome::Failed(reason),
+                },
+            }
+        };
+        emit(p, outcome);
     };
-    let extracted: Vec<_> = if misses.is_empty() {
-        Vec::new()
-    } else if let Ok(pool) = &*ICON_POOL {
-        pool.install(|| {
-            misses
-                .into_par_iter()
-                .map(|p| {
+    if let Ok(pool) = &*ICON_POOL {
+        // 1 件ずつ独立に積み、遅い共有と同じ塊に後続のパスを閉じ込めない。
+        pool.scope_fifo(|scope| {
+            for p in misses {
+                let run = &extract_one;
+                scope.spawn_fifo(move |_| {
                     let com = ICON_COM.with(|c| *c.get_or_init(init_icon_com));
-                    extract_one(p, com)
-                })
-                .collect()
-        })
+                    run(p, com);
+                });
+            }
+        });
     } else {
-        // 専用スレッドを確保できない時も、共有プールに戻さず呼び出し元で処理する。
         let com = init_icon_com();
-        let results = misses.into_iter().map(|p| extract_one(p, com)).collect();
+        for p in misses {
+            extract_one(p, com);
+        }
         if com.is_ok() {
             // SAFETY: このスレッドで成功した初期化と対にする。
             unsafe { windows::Win32::System::Com::CoUninitialize() };
         }
-        results
-    };
-    // Step 3: 抽出したものを挿入し、手元の PNG を返す（1 ロック）。
-    let mut cache = icons.lock().unwrap();
-    let Some(c) = cache.as_mut() else {
-        return all_unavailable(requested.into_iter().map(|(p, _)| p).collect());
-    };
-    let mut extracted = extracted.into_iter();
-    requested
-        .into_iter()
-        .map(|(p, hit)| {
-            if let Some(png) = hit {
-                return (p, IconOutcome::Png(png));
-            }
-            let outcome = match extracted.next().expect("無いものと同じ数だけ抽出した")
-            {
-                Ok(png) => {
-                    c.insert(p.clone(), png.clone(), cap);
-                    IconOutcome::Png(png)
-                }
-                // 抽出の間に、並行する worker が同じ path を入れていれば、それを返す。
-                Err(reason) => match c.get(&p) {
-                    Some(png) => IconOutcome::Png(png.to_vec()),
-                    None => IconOutcome::Failed(reason),
-                },
-            };
-            (p, outcome)
-        })
-        .collect()
+    }
 }
 
 #[cfg(test)]
@@ -230,6 +208,75 @@ mod tests {
     use snotra_core::config::Config;
     use snotra_core::engine::Engine;
     use snotra_core::history::HistoryStore;
+
+    // 専用プールを意図的に止める 2 試験が互いの空きを奪わないようにする。
+    static STALL_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    // 順序を問わない既存テスト用。重複も含めて要求に対応づける。
+    fn collect_icons(
+        state: &AppState,
+        icons: &IconCacheState,
+        paths: Vec<String>,
+        extract: impl Fn(&str) -> Result<Vec<u8>, IconFailure> + Sync,
+    ) -> Vec<(String, IconOutcome)> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        load_icon_pngs_with(state, icons, paths.clone(), extract, move |p, result| {
+            tx.send((p, result)).unwrap();
+        });
+        let mut got: Vec<_> = rx.into_iter().collect();
+        assert_eq!(got.len(), paths.len());
+        paths
+            .into_iter()
+            .map(|p| {
+                let i = got.iter().position(|(key, _)| *key == p).unwrap();
+                got.swap_remove(i)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn shell_query_failure_stops_retries_but_missing_handle_can_recover() {
+        assert!(!IconFailure::ShellQueryFailed(0).is_transient());
+        assert!(!IconFailure::ShellQueryFailed(53).is_transient());
+        assert!(IconFailure::NoIconHandle.is_transient());
+    }
+
+    #[test]
+    fn hit_and_fast_miss_arrive_while_one_path_is_blocked() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let _guard = STALL_TEST.lock().unwrap();
+        let timeout = Duration::from_secs(5);
+        let (tx, rx) = mpsc::channel();
+        let (started, blocked) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let wait = std::sync::Mutex::new(wait);
+        let loader = std::thread::spawn(move || {
+            let state = state_with_limit(1, true);
+            let (icons, _) = loaded_cache(1);
+            load_icon_pngs_with(
+                &state,
+                &icons,
+                paths(&["slow", "fast", "k0"]),
+                |p| {
+                    if p == "slow" {
+                        started.send(()).unwrap();
+                        wait.lock().unwrap().recv_timeout(timeout * 3).unwrap();
+                    }
+                    Ok(EXTRACTED.to_vec())
+                },
+                |p, result| tx.send((p, result)).unwrap(),
+            );
+        });
+        blocked.recv_timeout(timeout).unwrap();
+        let hit = rx.recv_timeout(timeout);
+        let fast = rx.recv_timeout(timeout);
+        release.send(()).unwrap();
+        loader.join().unwrap();
+        assert_eq!(hit.unwrap(), cached("k0"));
+        assert_eq!(fast.unwrap(), extracted("fast"));
+        assert_eq!(rx.into_iter().collect::<Vec<_>>(), [extracted("slow")]);
+    }
 
     /// 結果リストの長さを決める 3 つの設定をどれも `limit` にした状態。上限はその定数倍になる。
     fn state_with_limit(limit: usize, show_icons: bool) -> AppState {
@@ -353,7 +400,7 @@ mod tests {
         let state = state_with_limit(1, true);
         let (icons, mut keys) = loaded_cache(cap_of(&state));
 
-        let got = load_icon_pngs_with(&state, &icons, paths(&["new", "k0"]), |p| {
+        let got = collect_icons(&state, &icons, paths(&["new", "k0"]), |p| {
             assert_eq!(p, "new", "キャッシュにあるものは抽出しない");
             Ok(EXTRACTED.to_vec())
         });
@@ -373,6 +420,7 @@ mod tests {
         use std::sync::mpsc;
         use std::time::Duration;
 
+        let _guard = STALL_TEST.lock().unwrap();
         let timeout = Duration::from_secs(5);
         // 索引の構築も共有プールを使う。抽出を止める前に済ませ、検索だけを測る。
         let entries = (0..4096)
@@ -402,7 +450,7 @@ mod tests {
             let state = icon_state;
             let icons = loader_icons;
             let keys = (0..threads).map(|i| i.to_string()).collect();
-            load_icon_pngs_with(&state, &icons, keys, |_| {
+            collect_icons(&state, &icons, keys, |_| {
                 let (release, wait) = mpsc::channel();
                 started
                     .send((std::thread::current().name().map(str::to_owned), release))
@@ -421,7 +469,7 @@ mod tests {
         let (done, result) = mpsc::channel();
         let search = std::thread::spawn(move || {
             let count = state.engine.lock().unwrap().search("needle").len();
-            let hit = load_icon_pngs_with(&state, &icons, paths(&["k0"]), |_| {
+            let hit = collect_icons(&state, &icons, paths(&["k0"]), |_| {
                 panic!("キャッシュヒットを再抽出した")
             });
             let _ = done.send((count, hit));
@@ -436,13 +484,13 @@ mod tests {
         assert!(isolated);
     }
 
-    /// 抽出の結果は、要求の順だけでパスと対になる。取り違えると、別のファイルのアイコンが行に出る。
+    /// 完了順にかかわらず、要求したパスとそのアイコンの対を保つ。
     #[test]
     fn each_miss_gets_its_own_extraction() {
         let state = state_with_limit(1, true);
         let (icons, _) = loaded_cache(1);
 
-        let got = load_icon_pngs_with(&state, &icons, paths(&["a", "k0", "b"]), |p| {
+        let got = collect_icons(&state, &icons, paths(&["a", "k0", "b"]), |p| {
             Ok(p.as_bytes().to_vec())
         });
 
@@ -459,10 +507,10 @@ mod tests {
         let state = state_with_limit(1, true);
         let (icons, _) = loaded_cache(0);
 
-        load_icon_pngs_with(&state, &icons, paths(&["new"]), |_| Ok(EXTRACTED.to_vec()));
+        collect_icons(&state, &icons, paths(&["new"]), |_| Ok(EXTRACTED.to_vec()));
 
         assert!(icons.lock().unwrap().as_ref().unwrap().is_dirty());
-        let again = load_icon_pngs_with(&state, &icons, paths(&["new"]), |p| {
+        let again = collect_icons(&state, &icons, paths(&["new"]), |p| {
             panic!("キャッシュにあるものを抽出した: {p}")
         });
         assert_eq!(again, [extracted("new")]);
@@ -476,11 +524,13 @@ mod tests {
         let (icons, _) = loaded_cache(0);
         let names: Vec<String> = (0..cap + 2).map(|i| format!("n{i}")).collect();
 
-        let got = load_icon_pngs_with(&state, &icons, names.clone(), |_| Ok(EXTRACTED.to_vec()));
+        let got = collect_icons(&state, &icons, names.clone(), |_| Ok(EXTRACTED.to_vec()));
 
         let expected: Vec<_> = names.iter().map(|n| extracted(n)).collect();
         assert_eq!(got, expected);
-        assert_eq!(keys_of(&icons), names[2..], "保持するのは上限まで");
+        let retained = keys_of(&icons);
+        assert_eq!(retained.len(), cap);
+        assert!(retained.iter().all(|key| names.contains(key)));
     }
 
     #[test]
@@ -489,7 +539,7 @@ mod tests {
         let cap = cap_of(&state);
         let (icons, _) = loaded_cache(cap);
 
-        let got = load_icon_pngs_with(&state, &icons, paths(&["k0", "new"]), |_| {
+        let got = collect_icons(&state, &icons, paths(&["k0", "new"]), |_| {
             during_extraction(&icons, |cache| {
                 let cache = cache.as_mut().unwrap();
                 for i in 0..cap {
@@ -508,7 +558,7 @@ mod tests {
         let state = state_with_limit(1, true);
         let (icons, keys) = loaded_cache(cap_of(&state));
 
-        let got = load_icon_pngs_with(&state, &icons, paths(&["k1", "k0"]), |p| {
+        let got = collect_icons(&state, &icons, paths(&["k1", "k0"]), |p| {
             panic!("キャッシュにあるものを抽出した: {p}")
         });
 
@@ -517,18 +567,21 @@ mod tests {
         assert!(!icons.lock().unwrap().as_ref().unwrap().is_dirty());
     }
 
-    /// 捨てられたキャッシュを建て直さない。手元の PNG も返さない（捨てたのは、古いか不要だから）。
+    /// 通知済みのヒットは残し、破棄後に終わった抽出は返さない。
     #[test]
-    fn cache_dropped_during_extraction_makes_everything_unavailable() {
+    fn cache_drop_invalidates_only_outstanding_extractions() {
         let state = state_with_limit(1, true);
         let (icons, _) = loaded_cache(1);
 
-        let got = load_icon_pngs_with(&state, &icons, paths(&["k0", "new"]), |_| {
+        let got = collect_icons(&state, &icons, paths(&["k0", "new"]), |_| {
             during_extraction(&icons, |cache| *cache = None);
             Ok(EXTRACTED.to_vec())
         });
 
-        assert_eq!(got, all_unavailable(paths(&["k0", "new"])));
+        assert_eq!(
+            got,
+            [cached("k0"), ("new".to_owned(), IconOutcome::Unavailable)]
+        );
         assert!(icons.lock().unwrap().is_none());
     }
 
@@ -537,7 +590,7 @@ mod tests {
         let state = state_with_limit(1, true);
         let (icons, keys) = loaded_cache(1);
 
-        let got = load_icon_pngs_with(&state, &icons, paths(&["bad", "k0", "bad"]), |_| {
+        let got = collect_icons(&state, &icons, paths(&["bad", "k0", "bad"]), |_| {
             Err(IconFailure::NoColorBitmap)
         });
 
@@ -555,7 +608,7 @@ mod tests {
         let cap = cap_of(&state);
         let (icons, _) = loaded_cache(0);
 
-        let got = load_icon_pngs_with(&state, &icons, paths(&["new"]), |p| {
+        let got = collect_icons(&state, &icons, paths(&["new"]), |p| {
             during_extraction(&icons, |cache| {
                 cache.as_mut().unwrap().insert(p.to_string(), vec![0], cap);
             });

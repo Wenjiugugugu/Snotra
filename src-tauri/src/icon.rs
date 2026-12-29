@@ -159,7 +159,9 @@ impl IconFailure {
         match self {
             Self::ComInitFailed(_) => true,
             Self::CreateDcFailed(_) | Self::GetDiBitsFailed(_) | Self::IconInfoFailed(_) => true,
-            Self::ShellQueryFailed(_) | Self::NoIconHandle => true,
+            Self::NoIconHandle => true,
+            // 共有が応答しないと 1 回だけで約 40 秒かかる。6 回試しても回復しなかった (#1699)。
+            Self::ShellQueryFailed(_) => false,
             // モノクロ・全ゼロ・エンコード失敗はそのアイコン固有で、再試行しても同じ。
             Self::NoColorBitmap | Self::AllPixelsZero | Self::PngEncodeFailed => false,
         }
