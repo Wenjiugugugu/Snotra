@@ -262,8 +262,8 @@ impl ResultsView {
     /// **`IconCacheState` のロックを待たない**——worker の `ensure_icon_cache_loaded_if_enabled` は
     /// icons.bin のロードをロックの中で行う。取れなければこのフレームは引かず、引き済みにも入れない
     /// （次のフレームで引き直す。来なければ worker の経路が拾う）。ロックを持つのは PNG のバイト列を
-    /// 複製する間だけで、decode と `load_texture` はロックの外で行う（`load_icon_pngs` の 3 段ロック
-    /// 規律と同じ趣旨）。キャッシュが未ロード（`None`）なら引かない——ロードは worker の仕事のまま。
+    /// 複製する間だけで、decode と `load_texture` はロックの外で行う。
+    /// キャッシュが未ロード（`None`）なら引かない——ロードは worker の仕事のまま。
     ///
     /// **`icon_attempts` と `icon_pending` には触らない。** in-flight のキーも引く（理由は
     /// `cached_icon_candidates` の doc）。worker の結果が後から届けば、テクスチャを差し替えるだけである。

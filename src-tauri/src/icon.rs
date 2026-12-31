@@ -874,8 +874,8 @@ mod tests {
     /// - `encode`: `bgra_to_png`（BGRA → RGBA → PNG）。**`icons.bin` 永続化に必要**
     /// - `decode`: `png_to_color_image`（PNG → RGBA → `Color32`）。**miss 経路では
     ///   `encode` の直後に走る往復であり、抽出時の RGBA を渡せば省ける**
-    /// - `batch(N) parallel`: 実際の `load_icon_pngs` と同じ rayon 並列で N 件を一気に抽出した
-    ///   実時間。N は既定で `effective_result_limit`（200）に合わせる
+    /// - `batch(N) parallel`: rayon の共有プールで N 件を並列に抽出した実時間。
+    ///   製品の専用プールは通らない。N は既定で `effective_result_limit`（200）に合わせる
     ///
     /// 対象パスは既定で**既定の scan パスの母集団**（`Config::default_scan_paths()` = common Start Menu
     /// ＋ Desktop の `.lnk`）から先頭 200 件を採る。利用者が scan パスを変えていれば、実運用の母集団とは
@@ -966,7 +966,7 @@ mod tests {
             );
         }
 
-        // 実バッチ: load_icon_pngs の Step 2 と同じ rayon 並列で全件抽出した実時間。
+        // 共有プールでの一括抽出にかかる実時間を測る。
         // **キャッシュミス時に 1 回の settle が払う実額**である。
         let mut batch_us = Vec::new();
         for _ in 0..5 {
